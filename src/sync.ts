@@ -1,7 +1,8 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { writeFile } from "node:fs/promises";
-import { WcClient, pool } from "./client.js";
+import { setTimeout as sleep } from "node:timers/promises";
+import { WcClient, pool, imageExt, IMAGE_EXTS } from "./client.js";
 import { Store, upsertCircle, setMeta, saveJson, getMeta } from "./store.js";
 
 export interface SyncOptions {
@@ -16,6 +17,7 @@ export interface SyncOptions {
 }
 
 const HALLS = ["e123", "e7", "s12", "w12"];
+const CUT_RETRIES = 2;
 
 export async function syncMaps(client: WcClient, store: Store, log: (m: string) => void) {
   const pIns = store.db.prepare("INSERT OR REPLACE INTO placements (day,hall,space,wid,circle_id) VALUES (?,?,?,?,?)");
@@ -98,52 +100,105 @@ export async function syncFavorites(client: WcClient, store: Store, log: (m: str
 }
 
 export async function syncTiles(client: WcClient, store: Store, days: number[], conc: number, log: (m: string) => void) {
-  const { baseUrl, query } = await client.mapTileSas();
-  const jobs: { url: string; path: string }[] = [];
+  const jobs: { rel: string; path: string }[] = [];
   for (const day of days) {
     for (const hall of HALLS) {
       const excel = JSON.parse(readFileSync(join(store.dir, `mapdata/excel_${hall}.json`), "utf8"));
       const ms = excel.minimapSettings?.[0] ?? excel.minimapSettings;
       const cols = Math.ceil((ms?.BigmapWidth ?? 0) / 512);
       const rows = Math.ceil((ms?.BigmapHeight ?? 0) / 512);
+      const dir = join(store.dir, `map/Day${day}_${hall}`);
+      mkdirSync(dir, { recursive: true });
       for (let x = 0; x < cols; x++)
         for (let y = 0; y < rows; y++) {
-          const path = join(store.dir, `map/Day${day}_${hall}/${x}-${y}.png`);
-          if (!existsSync(path)) jobs.push({ url: `${baseUrl}Day${day}-${hall}/${x}-${y}.png${query}`, path });
+          const path = join(dir, `${x}-${y}.png`);
+          if (!existsSync(path)) jobs.push({ rel: `${ms.TableSize}/Day${day}-${hall}/${x}-${y}.png`, path });
         }
     }
   }
   log(`tiles: ${jobs.length} to download`);
-  let done = 0;
-  const failed: string[] = [];
-  await pool(jobs, conc, async (j) => {
+  if (!jobs.length) return;
+
+  const run = async (targets: typeof jobs) => {
+    const { baseUrl, query } = await client.mapTileSas();
+    const failed: typeof jobs = [];
+    let done = 0;
+    await pool(targets, conc, async (j) => {
+      try {
+        const buf = await client.download(baseUrl + j.rel + query);
+        if (!imageExt(buf)) throw new Error("not an image");
+        await writeFile(j.path, buf);
+      } catch {
+        failed.push(j);
+      }
+      if (++done % 200 === 0) log(`tiles: ${done}/${targets.length}`);
+    });
+    return failed;
+  };
+
+  let failed = await run(jobs);
+  if (failed.length) {
+    log(`tiles: retrying ${failed.length} with new SAS`);
     try {
-      await writeFile(j.path, await client.download(j.url));
-    } catch {
-      failed.push(j.url);
+      failed = await run(failed);
+    } catch (e) {
+      log(`tiles retry: ${e}`);
     }
-    if (++done % 200 === 0) log(`tiles: ${done}/${jobs.length}`);
-  });
-  if (failed.length) log(`tiles failed: ${failed.length} (例: ${failed[0]})`);
+  }
+  log(`tiles done: ${jobs.length - failed.length} saved, ${failed.length} failed`);
+  if (failed.length) log(`tiles failed: ${failed.map((j) => j.rel).join(", ")}`);
+}
+
+export function findCut(store: Store, wid: number): string | null {
+  return IMAGE_EXTS.map((ext) => resolve(store.dir, `cut/${wid}.${ext}`)).find((p) => existsSync(p)) ?? null;
+}
+
+function cutUrl(row: any): string | null {
+  const pick = (json: string | null) => (JSON.parse(json || "[]") as (string | null)[]).find(Boolean);
+  return pick(row.web_circle_cut_urls) ?? pick(row.circle_cut_urls) ?? null;
+}
+
+async function downloadCut(client: WcClient, url: string): Promise<Buffer> {
+  for (let retry = 0; ; retry++) {
+    try {
+      return await client.downloadCut(url);
+    } catch (e) {
+      if (retry >= CUT_RETRIES) throw e;
+      await sleep(500 * (retry + 1));
+    }
+  }
+}
+
+/** circles の1行からカット画像を保存してパスを返す（保存済みならそのパス） */
+export async function saveCut(client: WcClient, store: Store, row: any): Promise<string> {
+  const cached = findCut(store, row.id);
+  if (cached) return cached;
+  const url = cutUrl(row);
+  if (!url) throw new Error(`cut ${row.id}: no image url`);
+  const buf = await downloadCut(client, url);
+  const ext = imageExt(buf);
+  if (!ext) throw new Error(`cut ${row.id}: not an image (session expired?)`);
+  const path = resolve(store.dir, `cut/${row.id}.${ext}`);
+  await writeFile(path, buf);
+  return path;
 }
 
 export async function syncCuts(client: WcClient, store: Store, conc: number, log: (m: string) => void) {
-  const rows = store.db.prepare("SELECT id, web_circle_cut_urls FROM circles").all() as any[];
-  const jobs: { url: string; path: string }[] = [];
-  for (const r of rows) {
-    const urls: (string | null)[] = JSON.parse(r.web_circle_cut_urls || "[]");
-    const u = urls.find(Boolean);
-    if (u) {
-      const path = join(store.dir, `cut/${r.id}.jpg`);
-      if (!existsSync(path)) jobs.push({ url: "https://classic-webcatalog.circle.ms" + u, path });
-    }
-  }
+  const rows = store.db.prepare("SELECT id, web_circle_cut_urls, circle_cut_urls FROM circles").all() as any[];
+  const jobs = rows.filter((r) => cutUrl(r) && !findCut(store, r.id));
   log(`cuts: ${jobs.length} to download`);
   let done = 0;
-  await pool(jobs, conc, async (j) => {
-    await writeFile(j.path, await client.download(j.url));
-    if (++done % 500 === 0) log(`cuts: ${done}/${jobs.length}`);
+  const failed: { id: number; error: string }[] = [];
+  await pool(jobs, conc, async (r) => {
+    try {
+      await saveCut(client, store, r);
+    } catch (e) {
+      failed.push({ id: r.id, error: String(e) });
+    }
+    if (++done % 500 === 0) log(`cuts: ${done}/${jobs.length} (fail ${failed.length})`);
   });
+  log(`cuts done: ${jobs.length - failed.length} saved, ${failed.length} failed`);
+  if (failed.length) log(`cuts failed: ${failed.map((f) => f.id).join(", ")} (例: ${failed[0].error})`);
 }
 
 export async function sync(client: WcClient, store: Store, opt: SyncOptions = {}) {

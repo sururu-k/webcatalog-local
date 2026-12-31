@@ -8,7 +8,7 @@ import { z } from "zod";
 import { loadConfig } from "./config.js";
 import { openStore } from "./store.js";
 import { WcClient } from "./client.js";
-import { sync, stats } from "./sync.js";
+import { sync, stats, saveCut, findCut } from "./sync.js";
 
 const cfg = loadConfig();
 const store = openStore(cfg.dataDir);
@@ -94,6 +94,22 @@ server.tool(
     if (!row) return J({ error: "not found" });
     const detail = store.db.prepare("SELECT raw FROM details WHERE id=?").get(row.id) as any;
     return J({ circle: JSON.parse(row.raw), detail: detail ? JSON.parse(detail.raw) : null });
+  },
+);
+
+server.tool(
+  "wc_image",
+  "サークルカット画像を取得・保存してファイルパスを返す（保存済みなら再取得しない）",
+  { wid: z.number().describe("WebId") },
+  async ({ wid }) => {
+    const row = store.db.prepare("SELECT * FROM circles WHERE id=?").get(wid) as any;
+    if (!row) return J({ error: "not found" });
+    if (!cfg.aspxauth && !findCut(store, wid)) return J({ error: "aspxauth cookie未設定 (config.json or WC_ASPXAUTH)" });
+    try {
+      return J({ wid, name: row.name, path: await saveCut(new WcClient(cfg), store, row) });
+    } catch (e) {
+      return J({ error: String(e) });
+    }
   },
 );
 

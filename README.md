@@ -43,7 +43,12 @@ npx tsx src/cli.ts sync --days 2,3 --favorites --tiles --cuts --conc 8
 # 状態確認・検索
 npx tsx src/cli.ts stats
 npx tsx src/cli.ts search --q "男の娘" --limit 20
+
+# カット画像を1件取得（WebId または CircleId）
+npx tsx src/cli.ts image 24000002
 ```
+
+`image` は画像を `data/cut/{WebId}.{拡張子}` に保存し、`wid`・`name`・`path` をJSONで表示する。保存済みなら再取得しない。拡張子は実際の画像形式で決まる（通常は webp）。Webカットがないサークルは冊子用カットを使う。
 
 ## MCPツール（`src/server.ts`）
 
@@ -53,6 +58,7 @@ npx tsx src/cli.ts search --q "男の娘" --limit 20
 | `wc_sync` | Webカタログから差分/全件同期 |
 | `wc_search` | 名前・作者・説明文・ジャンル・スペース・日付・ホールで検索 |
 | `wc_circle` | WebId/CircleIdで完全レコード取得 |
+| `wc_image` | WebId（`wid`）でカット画像を取得・保存し、ファイルパスを返す |
 | `wc_space` | `東シ38a` 等のスペース→配置サークル |
 | `wc_map_spaces` | 日×ホールの全配置 |
 | `wc_favorites` | お気に入り（※Bronzeはサーバ側で20件までしか返さない） |
@@ -83,6 +89,7 @@ MCPクライアント設定例:
 | `GET /Map/GetGenrePosition2` | 同上 | ○ | ジャンル→ブロック位置 |
 | `GET /User/Favorites?page=N` | 同上 | ○ | お気に入り（Bronzeは常に先頭20件のみ） |
 | `GET /Map` | 同上 | ○ | 地図HTML（タイルSASを同梱） |
-| `GET {blob}/c109map-tiles/Day{N}-{hall}/{x}-{y}.png{?sas}` | SAS | ○ | 地図タイル 512px |
+| `GET {blob}/c109map-tiles/{TableSize}/Day{N}-{hall}/{x}-{y}.png{?sas}` | SAS | ○ | 地図タイル 512px（TableSize: 20/40/80/200） |
+| `GET /Spa/CachedImage/{wid}/…` | .ASPXAUTH | 未確認 | カット画像（WebP。未認証だと200でログインHTML） |
 
 ※ホール: `e123`(東1-3) `e7`(東7) `s12`(南1-2) `w12`(西1-2)。`Day`フィールドは `火/水/木` 表記。

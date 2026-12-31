@@ -78,11 +78,28 @@ export class WcClient {
     return { baseUrl: b[1], query: q[1].replace(/\\u0026/g, "&") };
   }
 
-  async download(url: string): Promise<Buffer> {
-    const res = await fetch(url, { headers: { "User-Agent": UA } });
-    if (!res.ok) throw new Error(`download ${url} -> ${res.status}`);
+  async download(url: string, headers: Record<string, string> = { "User-Agent": UA }): Promise<Buffer> {
+    const res = await fetch(url, { headers });
+    if (!res.ok) throw new Error(`download ${url.split("?")[0]} -> ${res.status}`);
     return Buffer.from(await res.arrayBuffer());
   }
+
+  /** カット画像(要クッキー。未認証だと200でログインHTMLが返る) */
+  downloadCut(path: string): Promise<Buffer> {
+    return this.download(BASE + path, this.headers());
+  }
+}
+
+export const IMAGE_EXTS = ["webp", "jpg", "png", "gif"] as const;
+
+/** 先頭バイトから画像形式を判定(カットの Content-Type は octet-stream のため使えない) */
+export function imageExt(buf: Buffer): (typeof IMAGE_EXTS)[number] | null {
+  const head = buf.toString("latin1", 0, 12);
+  if (head.startsWith("RIFF") && head.endsWith("WEBP")) return "webp";
+  if (head.startsWith("\xff\xd8\xff")) return "jpg";
+  if (head.startsWith("\x89PNG\r\n\x1a\n")) return "png";
+  if (head.startsWith("GIF8")) return "gif";
+  return null;
 }
 
 /** 簡易並列プール */
